@@ -13,7 +13,7 @@ flowchart TD
     Gateway --> Equipment[Equipment service :8001]
     Gateway --> Loan[Loan service :8002]
     Loan -->|equipment existence lookup| Equipment
-    Equipment --> DB[(Shared SQLite volume)]
+    Equipment --> EquipmentDB[(equipment.db / equipment_data)]
     Loan --> DB
     Equipment -->|equipment.created / equipment.updated| Broker[RabbitMQ :5672]
     Broker --> Worker[Loan event consumer]
@@ -28,7 +28,8 @@ flowchart TD
 | Loan Service | `services/loan_service/` | Create, list, change, and cancel loans; reject overlapping bookings |
 | RabbitMQ | `rabbitmq:4-management` | Topic exchange for equipment events |
 | Loan consumer | `messaging/consumer.py` | Consumes events and updates the `equipment_cache` table |
-| Shared database | Docker volume `shared_data` | Stores equipment, loans, deletion guards, and cache in `/data/lending_shared.db` |
+| Equipment database | Docker volume `equipment_data` | Stores equipment records in `/data/equipment.db` |
+| Loan database | Docker volume `loan_data` | Stores loans, deletion guards, and the equipment cache in `/data/loans.db` |
 
 Docker Compose starts **six containers**: `web`, `gateway`, `equipment`, `loan`, `rabbitmq`, and `loan_consumer`. RabbitMQ also has its own persistent `rabbitmq_data` volume.
 
@@ -175,7 +176,7 @@ docker compose logs --tail=30 loan_consumer
 Create an equipment item using the example above, then inspect the cache:
 
 ```bash
-docker compose exec loan_consumer python -c "import sqlite3; c=sqlite3.connect('/data/lending_shared.db'); print(c.execute('SELECT * FROM equipment_cache').fetchall()); c.close()"
+docker compose exec loan_consumer python -c "import sqlite3; c=sqlite3.connect('/data/loans.db'); print(c.execute('SELECT * FROM equipment_cache').fetchall()); c.close()"
 ```
 
 The newly created item should appear in the output. You can also inspect the `equipment.events` exchange and `loan.equipment.cache` queue at http://localhost:15672.
@@ -216,6 +217,29 @@ The test files are:
 - `tests/test_loan_service.py` — loan rules, overlap handling, and cancellation using an isolated database
 
 The last reported local run passed **26 tests**. That count is a project checkpoint, not a promise that every future environment or code revision will pass. The unit tests do **not** prove end-to-end RabbitMQ delivery; use the cache verification above for that.
+
+### Microservices integration tests
+
+The project includes 26 existing unit/API tests and
+3 live microservices integration tests.
+
+The integration tests verify:
+
+- API access through the Nginx gateway.
+- Independent Equipment and Loan databases.
+- RabbitMQ synchronization of equipment records.
+- Equipment-to-loan workflow across microservices.
+
+Run unit/API tests:
+
+    python -m pytest -q
+
+Run Docker integration tests:
+
+    python -m pytest -v tests/integration_microservices.py
+
+Integration tests require running Docker Compose services.
+GitLab CI and GitHub Actions use isolated test environments.
 
 ## Continuous integration
 
