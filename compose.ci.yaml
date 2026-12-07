@@ -1,0 +1,16 @@
+# Test-only override: independent Compose project and random local gateway port.
+# Requires Docker Compose 2.24.4+ for !override.
+services:
+  web:
+    ports: !override []
+  gateway:
+    ports: !override
+      - target: 8080
+        host_ip: 127.0.0.1
+        protocol: tcp
+  equipment:
+    ports: !override []
+  loan:
+    ports: !override []
+  rabbitmq:
+    ports: !override []

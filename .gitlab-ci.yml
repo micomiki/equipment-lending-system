@@ -3,6 +3,7 @@ stages:
   - test
   - quality
   - build
+  - integration
 
 workflow:
   rules:
@@ -59,3 +60,30 @@ build_loan:
   stage: build
   script:
     - docker build -f services/loan_service/Dockerfile -t equipment-lending-loan:ci .
+
+# -------------------------
+# Stage 4: Live integration tests (isolated test stack)
+# -------------------------
+# Requires Docker Compose >= 2.24.4 and a Windows PowerShell shell runner.
+integration_tests:
+  stage: integration
+  resource_group: equipment-lending-docker-integration
+  script:
+    - '$env:COMPOSE_PROJECT_NAME = "elsci$env:CI_PIPELINE_ID"'
+    - 'docker compose version'
+    - 'docker compose -f compose.yaml -f compose.ci.yaml config --quiet'
+    - 'if ($LASTEXITCODE -ne 0) { throw "Invalid CI Docker Compose configuration" }'
+    - 'docker compose -f compose.yaml -f compose.ci.yaml up -d --build --wait --wait-timeout 180'
+    - 'if ($LASTEXITCODE -ne 0) { throw "CI containers failed to start" }'
+    - '$gatewayMapping = docker compose -f compose.yaml -f compose.ci.yaml port gateway 8080'
+    - 'if ($LASTEXITCODE -ne 0) { throw "Could not discover gateway port" }'
+    - '$env:GATEWAY_URL = "http://127.0.0.1:" + ($gatewayMapping -split ":")[-1]'
+    - 'Write-Host "CI gateway is $env:GATEWAY_URL"'
+    - 'py -3.13 -m pip install -r requirements.txt pytest httpx'
+    - 'if ($LASTEXITCODE -ne 0) { throw "Could not install integration test dependencies" }'
+    - 'py -3.13 -m pytest -v tests/integration_microservices.py'
+    - 'if ($LASTEXITCODE -ne 0) { throw "Integration tests failed" }'
+  after_script:
+    - '$env:COMPOSE_PROJECT_NAME = "elsci$env:CI_PIPELINE_ID"'
+    - 'docker compose -f compose.yaml -f compose.ci.yaml logs --tail=80'
+    - 'docker compose -f compose.yaml -f compose.ci.yaml down --remove-orphans --volumes'
