@@ -8,15 +8,15 @@ Run against a disposable test stack/database, not production data.
 """
 
 import json
+import os
 import subprocess
 import time
 from datetime import date, timedelta
 from uuid import uuid4
 
 import httpx
-import pytest
 
-GATEWAY = "http://localhost:8080"
+GATEWAY = os.environ.get("GATEWAY_URL", "http://localhost:8080")
 
 
 def _tables(service: str, db_path: str) -> set[str]:
