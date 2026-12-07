@@ -226,3 +226,39 @@ The last reported local run passed **26 tests**. That count is a project checkpo
 - Docker Compose configuration validation
 - Separate Docker builds for the web, equipment, and loan images
 
+Ensure the Ruff CI command covers `messaging/` as well as `web/`, `clients/`, `services/`, and `tests/`. Make sure Docker Desktop's Linux engine is accessible from the GitLab runner account.
+
+
+## Project layout
+
+```text
+equipment_lending/
+├── web/                         # FastAPI HTML frontend
+│   └── main.py
+├── clients/                     # HTTP clients for backend APIs
+│   ├── equipment_client.py
+│   └── loan_client.py
+├── services/
+│   ├── equipment_service/       # API, models, database, Dockerfile
+│   └── loan_service/            # API, models, database, Dockerfile
+├── messaging/
+│   ├── publisher.py             # RabbitMQ equipment events
+│   └── consumer.py              # Equipment cache consumer
+├── gateway/
+│   └── nginx.conf               # Gateway routing
+├── templates/                   # Jinja2 HTML templates
+├── static/                      # Stylesheet
+├── tests/                       # Unit tests
+├── images/                      # Domain concept map image
+│   └── Equipment_Lending.jpg
+├── .github/workflows/           # GitHub Actions CI
+│   └── ci.yml
+├── Dockerfile                   # Web image
+├── compose.yaml                 # Six services + named volumes
+├── requirements.txt
+├── requirements-dev.txt
+├── .gitlab-ci.yml
+├── .dockerignore
+├── .gitignore
+└── README.md
+```
