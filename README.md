@@ -279,6 +279,7 @@ GitLab CI runs on the configured Windows runner, while `.github/workflows/ci.yml
 
 Ensure the Ruff CI command covers `messaging/` as well as `web/`, `clients/`, `services/`, and `tests/`. Make sure Docker Desktop's Linux engine is accessible from the GitLab runner account.
 
+
 ## Project layout
 
 ```text
