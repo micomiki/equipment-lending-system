@@ -14,3 +14,5 @@ services:
     ports: !override []
   rabbitmq:
     ports: !override []
+  jaeger:
+    ports: !override []    

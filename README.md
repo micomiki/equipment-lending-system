@@ -1,288 +1,264 @@
 # Equipment Lending System
 
-A containerized equipment lending application built with **FastAPI**, **Nginx**, **RabbitMQ**, and **SQLite**. The project is structured for the university Continuous Integration assignment and its Checkpoint 5 microservices architecture.
+A web-based equipment inventory and loan management application built with **FastAPI microservices**, **Nginx**, **RabbitMQ**, and **SQLite**. It supports equipment management, date-based loans, and availability searches. **OpenTelemetry** and **Jaeger** provide visibility into requests across services.
 
-Users manage equipment and date-based loans through a browser. A separate web frontend calls two backend services through one Nginx API gateway. The backend services share a SQLite database for this classroom deployment, while RabbitMQ delivers equipment-change events to a separate loan-side consumer.
+## Features
+
+- **Equipment catalog:** Add, view, and update equipment records.
+- **Loan management:** Create, reschedule, view, and cancel loans.
+- **Availability search:** Find equipment without overlapping active loans for a selected period.
+- **Independent service databases:** Equipment and Loan services own separate SQLite files and Docker volumes.
+- **Asynchronous events:** RabbitMQ sends equipment-change notifications to a loan-side cache consumer.
+- **Distributed tracing:** Follow a loan request across the Loan and Equipment services in Jaeger.
+- **Automated checks:** Unit/API tests, live integration tests, linting, and Docker builds in CI.
 
 ## Architecture
 
 ```mermaid
 flowchart TD
-    Browser[Browser] --> Web[Web frontend :8000]
-    Web --> Gateway[Nginx API gateway :8080]
-    Gateway --> Equipment[Equipment service :8001]
-    Gateway --> Loan[Loan service :8002]
-    Loan -->|equipment existence lookup| Equipment
-    Equipment --> EquipmentDB[(equipment.db / equipment_data)]
-    Loan --> DB
-    Equipment -->|equipment.created / equipment.updated| Broker[RabbitMQ :5672]
-    Broker --> Worker[Loan event consumer]
-    Worker -->|upsert equipment_cache| DB
+    Browser[Browser] --> Web[Web frontend]
+    Web --> Gateway[Nginx API gateway]
+    Gateway --> Equipment[Equipment Service]
+    Gateway --> Loan[Loan Service]
+
+    Equipment --> EquipmentDB[(equipment.db)]
+    Loan --> LoanDB[(loans.db)]
+    Loan -->|HTTP equipment validation| Equipment
+
+    Equipment -->|equipment.created / equipment.updated| RabbitMQ[RabbitMQ]
+    RabbitMQ --> Consumer[Loan event consumer]
+    Consumer -->|update equipment_cache| LoanDB
+
+    Loan -.->|OpenTelemetry spans| Jaeger[Jaeger]
+    Equipment -.->|OpenTelemetry spans| Jaeger
 ```
 
-| Component | Implementation | Responsibility |
+| Component | Location | Responsibility |
 | --- | --- | --- |
-| Web frontend | `web/main.py` | Dashboard, HTML forms, equipment and loan views, availability search |
-| API gateway | `gateway/nginx.conf` | Routes `/equipment` to Equipment Service and `/loans` to Loan Service |
-| Equipment Service | `services/equipment_service/` | List, retrieve, create, and update equipment; publish change events |
-| Loan Service | `services/loan_service/` | Create, list, change, and cancel loans; reject overlapping bookings |
-| RabbitMQ | `rabbitmq:4-management` | Topic exchange for equipment events |
-| Loan consumer | `messaging/consumer.py` | Consumes events and updates the `equipment_cache` table |
-| Equipment database | Docker volume `equipment_data` | Stores equipment records in `/data/equipment.db` |
-| Loan database | Docker volume `loan_data` | Stores loans, deletion guards, and the equipment cache in `/data/loans.db` |
+| Web frontend | `web/`, `templates/`, `static/` | Provides forms and equipment, loan, and availability pages |
+| API gateway | `gateway/nginx.conf` | Routes `/equipment` and `/loans` API requests |
+| Equipment Service | `services/equipment_service/` | Owns equipment records and publishes changes |
+| Loan Service | `services/loan_service/` | Owns loans, availability rules, and the equipment cache |
+| Loan Consumer | `messaging/consumer.py` | Applies equipment events to the Loan Service's cache |
+| RabbitMQ | `rabbitmq` container | Delivers equipment-change events |
+| Jaeger | `jaeger` container | Receives and displays distributed traces |
 
-Docker Compose starts **six containers**: `web`, `gateway`, `equipment`, `loan`, `rabbitmq`, and `loan_consumer`. RabbitMQ also has its own persistent `rabbitmq_data` volume.
+The **Equipment Service** stores `/data/equipment.db` in the `equipment_data` volume. The **Loan Service** stores `/data/loans.db` in `loan_data`. The Loan Consumer writes to the Loan Service's database, not to the Equipment Service's database. RabbitMQ has its own persistent volume.
 
-> **Deployment scope:** Sharing a SQLite file across containers on a single Docker host is a classroom-oriented arrangement, not a production multi-host database architecture. The web frontend has no direct SQLite access; its calls go through the gateway. The Loan Service also makes an internal equipment lookup directly to the Equipment Service.
+Loan creation checks equipment through an HTTP request to the Equipment Service. Equipment-change events independently update the Loan Service's local `equipment_cache` table. The cache is not currently used as the authority for loan creation.
 
-## Domain Concept Map
+### Domain model
 
-The following diagram illustrates the relationships between the main actors and business concepts in the Equipment Lending System.
+![Equipment Lending System domain concept map](images/Equipment_Lending.jpg)
 
-![Domain Concept Map: Equipment Lending System](images/Equipment_Lending.jpg)
+A loan references one equipment item, and an item can be loaned multiple times on non-overlapping dates. The conceptual User and Administrator roles in the diagram describe domain responsibilities; authentication and role-based permissions are not implemented.
 
+## Requirements
 
-**Concept meanings:** A **User** creates, changes, or cancels a **Loan**. Each **Loan** is for one **Equipment** item. An **Administrator** manages the equipment catalog. The conceptual roles express the intended domain; the current application does not implement authentication or role-based authorization for `User` and `Administrator`.
+- [Docker Engine](https://docs.docker.com/engine/) or Docker Desktop with Linux container support
+- [Docker Compose](https://docs.docker.com/compose/) (version 2.24.4 or newer for the CI override file)
+- [Git](https://git-scm.com/) to clone the repository
+- Python 3.13 and `pip` **only** if you want to run the tests outside Docker
 
-This map complements the **DDD context map** above: equipment management belongs to the Equipment Catalog context, while loan management belongs to the Loan Management context. Neither diagram is intended as a physical database schema.
+## Quick start
 
-**Key business rules:**
-
-- An equipment item may be referenced by many loans over time, but **two active loans for the same equipment cannot overlap**, including on their boundary dates.
-- A loan's start date must be on or before its end date; dates use ISO `YYYY-MM-DD` format.
-- A loan can be **active** or **cancelled**. A cancelled loan does not block availability and cannot be changed.
-- Equipment is modeled with **active** and **deleted** lifecycle statuses, but the deletion operation is **not yet enabled** in the web application.
-- The equipment ID in a Loan is a cross-context reference. The current shared database implementation does not enforce this link with a SQL foreign key; the Loan Service checks existence through the Equipment API.
-
-### Supporting technical data models
-
-These are infrastructure/read-model concepts, not additional business aggregates:
-
-| Model | Purpose | Owned/updated by |
-| --- | --- | --- |
-| `equipment_cache` | Stores the latest consumed equipment name, description, and status | RabbitMQ loan consumer |
-| `equipment_deletion_guards` | Records pending/deleted states for an unfinished coordinated deletion workflow | Loan Service's deletion guard logic |
-
-The Equipment Service is the source of truth for equipment records. Because event publishing is not transactional with database commits, `equipment_cache` can temporarily or permanently lag behind the source if publication fails; use it as a demonstration of asynchronous synchronization, not as a guaranteed consistent source of truth.
-
-## Prerequisites
-
-- Docker Desktop (Linux containers) with Docker Compose
-- For local development/tests: Python 3.13 (the GitLab runner uses `py -3.13`), `pip`, and a virtual environment
-- Git, for cloning and pushing changes
-
-## Quick start with Docker
-
-From the project root:
+Clone the repository and start the application from its root directory:
 
 ```bash
+git clone https://github.com/micomiki/equipment-lending-system.git
+cd equipment-lending-system
+
 docker compose config --quiet
 docker compose up -d --build
 docker compose ps
 ```
 
-Visit:
+Docker Compose builds the Python images and initializes the application databases on startup.
 
-| URL | Purpose |
+### Local services
+
+The host ports depend on your `compose.yaml` configuration. The following are the usual local addresses when the default mappings are used:
+
+| URL | Description |
 | --- | --- |
-| http://localhost:8000 | Web frontend |
-| http://localhost:8000/ui/equipment | Equipment management |
-| http://localhost:8000/ui/loans | Loan management |
-| http://localhost:8000/ui/availability | Equipment availability search |
-| http://localhost:8080/health | Nginx gateway health |
-| http://localhost:8080/equipment | Equipment API through the gateway |
-| http://localhost:8080/loans | Loan API through the gateway |
-| http://localhost:8001/docs | Equipment Service Swagger/OpenAPI UI (development port) |
-| http://localhost:8002/docs | Loan Service Swagger/OpenAPI UI (development port) |
-| http://localhost:15672 | RabbitMQ management dashboard |
+| `http://localhost:8000` | Web application |
+| `http://localhost:8000/ui/equipment` | Equipment management |
+| `http://localhost:8000/ui/loans` | Loan management |
+| `http://localhost:8000/ui/availability` | Availability search |
+| `http://localhost:8080/health` | API gateway health check |
+| `http://localhost:8080/equipment` | Equipment API |
+| `http://localhost:8080/loans` | Loan API |
+| `http://localhost:15672` | RabbitMQ management UI |
+| `http://localhost:16686` | Jaeger tracing UI (when enabled) |
 
-RabbitMQ's **development-only** username and password are configured in `compose.yaml`. Change the example credentials and their corresponding connection URLs before exposing the application outside your local machine. The current Compose configuration publishes backend and broker ports on the host for demonstration purposes.
+**Port configuration:** Docker services communicate using their service names and internal ports (`gateway:8080`, `equipment:8001`, and `loan:8002`), regardless of the host port mappings. If a host port is unavailable, change only its published mapping in `compose.yaml`. For example, `127.0.0.1:18080:8080` makes the gateway available at `http://localhost:18080` without changing internal service URLs. Use the resulting gateway address in the examples and integration tests below.
 
-Stop without deleting stored data:
+Equipment and Loan do not need publicly published host ports because the gateway and other containers can reach them on the Docker network.
+
+Stop the application without removing stored data:
 
 ```bash
 docker compose down
 ```
 
-**Do not run `docker compose down -v` unless you intentionally want to delete the database and RabbitMQ volumes.** The current shared volume is separate from any previous `equipment_data` and `loan_data` volumes; existing data from those older volumes is not automatically migrated.
+**Data persistence:** The `equipment_data`, `loan_data`, and `rabbitmq_data` volumes persist across normal container restarts. Running `docker compose down -v` deletes these volumes and their data.
 
-## Application functionality
+## API
 
-**Equipment:** View, add, and edit items using the browser. The Equipment Service provides `GET`, `POST`, and `PATCH` endpoints. Records have an internal `status` column; active records are returned by the public equipment API.
+The Nginx gateway forwards requests using the following paths (without an `/api` prefix):
 
-**Loans:** View loans, create a loan for an existing equipment item, change the dates of an active loan, and cancel a loan. Dates must use `YYYY-MM-DD`; the end date cannot precede the start date. Date ranges are **inclusive**, so a second active loan that begins on an existing loan's end date conflicts. Cancelled loans do not block availability.
-
-**Availability:** The web frontend retrieves equipment and loan records and excludes equipment whose active loan overlaps the requested dates.
-
-**Equipment deletion is currently disabled in the web interface.** Although a lifecycle status and a deletion-guard table exist, a complete, tested cross-service deletion workflow has not been finished. Do not describe deletion as a supported feature.
-
-## API reference
-
-The Nginx gateway keeps the original backend paths (it does **not** add an `/api` prefix).
-
-| Method | Gateway path | Description |
+| Method | Path | Description |
 | --- | --- | --- |
 | `GET` | `/equipment` | List active equipment |
-| `GET` | `/equipment/{equipment_id}` | Retrieve active equipment |
-| `POST` | `/equipment` | Add equipment |
-| `PATCH` | `/equipment/{equipment_id}` | Edit equipment |
+| `GET` | `/equipment/{equipment_id}` | Retrieve equipment |
+| `POST` | `/equipment` | Create equipment |
+| `PATCH` | `/equipment/{equipment_id}` | Update equipment |
 | `GET` | `/loans` | List loans |
-| `GET` | `/loans/{loan_id}` | Retrieve one loan |
+| `GET` | `/loans/{loan_id}` | Retrieve a loan |
 | `POST` | `/loans` | Create a loan |
 | `PATCH` | `/loans/{loan_id}` | Change loan dates |
 | `POST` | `/loans/{loan_id}/cancel` | Cancel a loan |
-| `GET` | `/loans/active/equipment/{equipment_id}` | Find active loans for an item |
+| `GET` | `/loans/active/equipment/{equipment_id}` | List active loans for equipment |
 
-There is **no active DELETE endpoint** in this version. Backend Swagger pages are available on ports 8001 and 8002.
+### Create equipment and a loan
 
-### Example: create equipment and a loan
-
-Using Git Bash or another shell with `curl`:
+These commands use a Bash-compatible terminal. Set `API_BASE_URL` to the gateway address defined by your Compose port mapping:
 
 ```bash
-curl -X POST http://localhost:8080/equipment \
+export API_BASE_URL="http://localhost:8080"
+
+curl -i -X POST "$API_BASE_URL/equipment" \
   -H "Content-Type: application/json" \
-  -d '{"name":"Demo Laptop","description":"Checkpoint 5 example"}'
+  -d '{"name":"Demo Laptop","description":"Portable computer"}'
 ```
 
-Note the returned equipment `id`, and substitute it below:
+Copy the returned equipment `id` and use it in the next request, replacing `1` as needed. Choose dates that do not overlap an existing active loan:
 
 ```bash
-curl -X POST http://localhost:8080/loans \
+curl -i -X POST "$API_BASE_URL/loans" \
   -H "Content-Type: application/json" \
-  -d '{"equipment_id":1,"start_date":"2026-12-01","end_date":"2026-12-05"}'
+  -d '{"equipment_id":1,"start_date":"2030-01-10","end_date":"2030-01-12"}'
 ```
 
-Attempting to create another *active* loan for the same equipment with overlapping dates returns `409 Conflict`.
+A successful creation returns **HTTP 201**; a conflicting active loan returns **HTTP 409**. Loan date ranges include both their start and end dates. Dates must use `YYYY-MM-DD` and the end date cannot be earlier than the start date. Cancelled loans no longer block availability.
 
-## RabbitMQ event flow
+## Event-driven synchronization
 
-1. The Equipment Service inserts or updates an equipment record in SQLite.
-2. After the database transaction commits, `messaging/publisher.py` publishes `equipment.created` or `equipment.updated` to the durable topic exchange `equipment.events`.
-3. The separate `loan_consumer` process listens on the durable queue `loan.equipment.cache`, bound using the routing key `equipment.*`.
-4. `messaging/consumer.py` upserts the equipment information into the shared database's `equipment_cache` table and acknowledges the event after processing.
+The equipment event flow is:
 
-The consumer also recognizes `equipment.deleted`, but **the application does not yet produce deletion events through a working deletion API**. The cache is a messaging demonstration; loan creation currently still checks the Equipment Service synchronously.
+1. Equipment is created or updated in `equipment.db`.
+2. `messaging/publisher.py` publishes `equipment.created` or `equipment.updated` to the `equipment.events` RabbitMQ exchange.
+3. The Loan Consumer receives events from the `loan.equipment.cache` queue.
+4. `messaging/consumer.py` updates the `equipment_cache` table in `loans.db`.
 
-### Verify event processing
-
-First check that all containers are running:
+Inspect consumer activity:
 
 ```bash
-docker compose ps
-docker compose logs --tail=30 loan_consumer
+docker compose logs --tail=50 loan_consumer
 ```
 
-Create an equipment item using the example above, then inspect the cache:
+Inspect the cache:
 
 ```bash
-docker compose exec loan_consumer python -c "import sqlite3; c=sqlite3.connect('/data/loans.db'); print(c.execute('SELECT * FROM equipment_cache').fetchall()); c.close()"
+docker compose exec loan python -c "import sqlite3; c=sqlite3.connect('/data/loans.db'); print(c.execute('SELECT * FROM equipment_cache').fetchall()); c.close()"
 ```
 
-The newly created item should appear in the output. You can also inspect the `equipment.events` exchange and `loan.equipment.cache` queue at http://localhost:15672.
+Events are processed asynchronously, so the cache can briefly lag behind Equipment Service data. Event publication is not coupled to the equipment database commit by a transactional outbox; failed publication can also leave the cache stale.
 
-**Reliability limitations:** Event publication occurs after the SQL commit rather than through a transactional outbox. Failed publication can leave the cache behind the source record. Upserts help with repeated messages, but event versioning, reordering protection, and full failure recovery are not implemented. The Pika blocking API may emit a deprecation warning depending on the installed version.
+## Distributed tracing
 
-## Local development and tests
+OpenTelemetry instruments incoming FastAPI requests and outgoing HTTPX requests in the Loan and Equipment services. Trace context is propagated across the HTTP call, and spans are exported over OTLP to Jaeger.
 
-For Windows Git Bash (from the project root):
+To inspect a request across both services:
+
+1. Start the Docker Compose stack with Jaeger enabled.
+2. Create a loan through the gateway using the API example above or the web interface.
+3. Open `http://localhost:16686` (or the published Jaeger UI port in your Compose file).
+4. Search for recent traces from **`loan-service`** and open the loan-creation trace.
+5. Verify that the same trace contains spans from **`loan-service`** and **`equipment-service`**.
+
+![Distributed trace showing Loan Service and Equipment Service](images/jaeger_trace.webp)
+
+The HTTP path is instrumented; RabbitMQ event propagation is not yet included in the same distributed trace. Jaeger in this setup is intended for local development and debugging.
+
+## Development and testing
+
+Create a virtual environment using a compatible Python version and install the application and test tools:
 
 ```bash
-py -3.13 -m venv .venv
-source .venv/Scripts/activate
-python -m pip install -r requirements-dev.txt
-python -m pip install ruff
+python -m venv .venv
 ```
 
-For macOS/Linux, replace the first two commands with `python3 -m venv .venv` and `source .venv/bin/activate`.
+Activate it with the command for your shell:
 
-> **Dependency housekeeping:** Before installing from the reviewed archive, remove the accidental `httpx2` line in `requirements-dev.txt` and the duplicate `pika>=1.3,<2` line in `requirements.txt`. The development requirements should include `-r requirements.txt`, `pytest`, and `httpx`.
+| Shell | Activate virtual environment |
+| --- | --- |
+| macOS / Linux (Bash or Zsh) | `source .venv/bin/activate` |
+| Windows Git Bash | `source .venv/Scripts/activate` |
+| Windows PowerShell | `.venv\Scripts\Activate.ps1` |
 
-Run all unit tests:
+Then install dependencies:
+
+```bash
+python -m pip install -r requirements.txt pytest ruff
+```
+
+### Unit and API tests
 
 ```bash
 python -m pytest -q
-```
-
-Run linting:
-
-```bash
 python -m ruff check web/ clients/ services/ messaging/ tests/
 ```
 
-The test files are:
+### Live microservices integration tests
 
-- `tests/test_web_frontend.py` — web routes and mocked service responses
-- `tests/test_equipment_service.py` — equipment API and isolated temporary database
-- `tests/test_loan_service.py` — loan rules, overlap handling, and cancellation using an isolated database
+Start the services first. The integration suite makes real API requests and checks gateway access, database isolation, equipment-event processing, and loan creation:
 
-The last reported local run passed **26 tests**. That count is a project checkpoint, not a promise that every future environment or code revision will pass. The unit tests do **not** prove end-to-end RabbitMQ delivery; use the cache verification above for that.
+```bash
+docker compose up -d --build
+GATEWAY_URL=http://localhost:8080 python -m pytest -v tests/integration_microservices.py
+```
 
-### Microservices integration tests
+If you use a different gateway host port, update `GATEWAY_URL` accordingly. These tests create records; run them against a disposable test stack rather than important application data.
 
-The project includes 26 existing unit/API tests and
-3 live microservices integration tests.
+CI jobs use a separate Compose project name for isolated data volumes and `compose.ci.yaml` to override published host ports. Validate the combined configuration with:
 
-The integration tests verify:
-
-- API access through the Nginx gateway.
-- Independent Equipment and Loan databases.
-- RabbitMQ synchronization of equipment records.
-- Equipment-to-loan workflow across microservices.
-
-Run unit/API tests:
-
-    python -m pytest -q
-
-Run Docker integration tests:
-
-    python -m pytest -v tests/integration_microservices.py
-
-Integration tests require running Docker Compose services.
-GitLab CI and GitHub Actions use isolated test environments.
+```bash
+docker compose -f compose.yaml -f compose.ci.yaml config --quiet
+```
 
 ## Continuous integration
 
-`.gitlab-ci.yml` defines a Windows shell-runner pipeline tagged **`windows-local`**, using Python 3.13. The pipeline includes:
+The repository includes **GitHub Actions** (`.github/workflows/ci.yml`) and **GitLab CI** (`.gitlab-ci.yml`) configuration for automated quality checks:
 
-- Unit tests with pytest
-- Code quality with Ruff
+- Python unit/API tests and Ruff linting
 - Docker Compose configuration validation
-- Separate Docker builds for the web, equipment, and loan images
+- Individual Docker image builds
+- Live integration tests against an isolated Compose stack
 
-Ensure the Ruff CI command covers `messaging/` as well as `web/`, `clients/`, `services/`, and `tests/`. Make sure Docker Desktop's Linux engine is accessible from the GitLab runner account.
+The GitLab pipeline requires a configured runner with Docker access. The GitHub Actions workflow runs on GitHub-hosted runners.
 
-
-## Project layout
+## Project structure
 
 ```text
-equipment_lending/
-├── web/                         # FastAPI HTML frontend
-│   └── main.py
-├── clients/                     # HTTP clients for backend APIs
-│   ├── equipment_client.py
-│   └── loan_client.py
+equipment-lending-system/
+├── clients/                   # HTTP clients for service APIs
+├── gateway/nginx.conf         # Reverse proxy configuration
+├── images/                    # Domain diagram and tracing example
+├── messaging/                 # RabbitMQ publisher and consumer
 ├── services/
-│   ├── equipment_service/       # API, models, database, Dockerfile
-│   └── loan_service/            # API, models, database, Dockerfile
-├── messaging/
-│   ├── publisher.py             # RabbitMQ equipment events
-│   └── consumer.py              # Equipment cache consumer
-├── gateway/
-│   └── nginx.conf               # Gateway routing
-├── templates/                   # Jinja2 HTML templates
-├── static/                      # Stylesheet
-├── tests/                       # Unit tests
-├── images/                      # Domain concept map image
-│   └── Equipment_Lending.jpg
-├── .github/workflows/           # GitHub Actions CI
-│   └── ci.yml
-├── Dockerfile                   # Web image
-├── compose.yaml                 # Six services + named volumes
-├── requirements.txt
-├── requirements-dev.txt
-├── .gitlab-ci.yml
-├── .dockerignore
-├── .gitignore
+│   ├── equipment_service/     # Equipment API and database
+│   └── loan_service/          # Loan API and database
+├── static/                    # Frontend styles
+├── templates/                 # Frontend HTML templates
+├── tests/                     # Unit and integration tests
+├── web/                       # FastAPI web frontend
+├── .github/workflows/ci.yml   # GitHub Actions workflow
+├── .gitlab-ci.yml             # GitLab pipeline
+├── compose.yaml               # Local application stack
+├── compose.ci.yaml            # Isolated CI test overrides
+├── Dockerfile                 # Frontend image
+├── requirements.txt           # Runtime dependencies
+├── requirements-dev.txt       # Development dependency specification
 └── README.md
 ```

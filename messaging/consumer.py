@@ -1,4 +1,4 @@
-"""Consume equipment events into a read-model in the shared SQLite database."""
+"""Consume RabbitMQ equipment events into the Loan Service's local SQLite cache."""
 
 import json
 import logging
