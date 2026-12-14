@@ -31,6 +31,7 @@ def db():
 
 def init_db():
     with db() as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("""
             CREATE TABLE IF NOT EXISTS equipment (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -56,6 +57,12 @@ def init_db():
                     CHECK(status IN ('active', 'deleted'))
             """)
 
+
+
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_equipment_active "
+            "ON equipment(status, id)"
+        )
 
 
 def rows(sql, params=()):

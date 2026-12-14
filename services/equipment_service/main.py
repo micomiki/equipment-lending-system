@@ -1,7 +1,7 @@
 
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
 
 from messaging.publisher import publish_event
 from services.equipment_service.database import db, init_db, rows
@@ -27,15 +27,21 @@ def health():
 
 
 @app.get("/equipment")
-def list_equipment():
-    return rows(
-        """
-        SELECT id, name, description
-        FROM equipment
-        WHERE status='active'
-        ORDER BY id
-        """
-    )
+def list_equipment(limit: int | None = Query(default=None, ge=1, le=500), offset: int = Query(default=0, ge=0)):
+    """List active equipment; optional pagination preserves existing clients."""
+    sql = """
+        SELECT id, name, description FROM equipment
+        WHERE status='active' ORDER BY id
+    """
+    params = ()
+    if limit is not None:
+        sql += " LIMIT ? OFFSET ?"
+        params = (limit, offset)
+    elif offset:
+        sql += " LIMIT -1 OFFSET ?"
+        params = (offset,)
+    return rows(sql, params)
+
 
 @app.get("/equipment/{equipment_id}")
 def get_equipment(equipment_id: int):

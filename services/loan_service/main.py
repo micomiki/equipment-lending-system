@@ -3,7 +3,7 @@ from contextlib import asynccontextmanager
 from datetime import date
 
 import httpx
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
 
 from clients.equipment_client import get_equipment
 from services.loan_service.database import db, init_db, rows
@@ -61,8 +61,17 @@ def health():
 
 
 @app.get("/loans")
-def list_loans():
-    return rows("SELECT * FROM loans ORDER BY id")
+def list_loans(limit: int | None = Query(default=None, ge=1, le=500), offset: int = Query(default=0, ge=0)):
+    """List loans. Pagination is optional to preserve existing API clients."""
+    sql = "SELECT * FROM loans ORDER BY id"
+    params = ()
+    if limit is not None:
+        sql += " LIMIT ? OFFSET ?"
+        params = (limit, offset)
+    elif offset:
+        sql += " LIMIT -1 OFFSET ?"
+        params = (offset,)
+    return rows(sql, params)
 
 
 @app.get("/loans/{loan_id}")
@@ -86,20 +95,31 @@ def get_loan(loan_id: int):
 def create_loan(item: LoanCreate):
     valid_dates(item.start_date, item.end_date)
 
-    with db() as conn:
-        # Serialize loan creation and deletion coordination.
-        conn.execute("BEGIN IMMEDIATE")
+    # Never hold SQLite's write lock while waiting for a network request.
+    try:
+        equipment = get_equipment(item.equipment_id)
+    except httpx.RequestError as exc:
+        raise HTTPException(
+            status_code=503, detail="Equipment Service unavailable."
+        ) from exc
+    except httpx.HTTPStatusError as exc:
+        raise HTTPException(
+            status_code=502, detail="Equipment Service returned an error."
+        ) from exc
 
-        # Block borrowing while equipment deletion is pending.
+    if equipment is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Equipment {item.equipment_id} not found.",
+        )
+
+    # Keep deletion guard, overlap check and INSERT within one write transaction.
+    with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         guard = conn.execute(
-            """
-            SELECT status
-            FROM equipment_deletion_guards
-            WHERE equipment_id=?
-            """,
+            "SELECT status FROM equipment_deletion_guards WHERE equipment_id=?",
             (item.equipment_id,),
         ).fetchone()
-
         if guard is not None:
             raise HTTPException(
                 status_code=409,
@@ -108,28 +128,6 @@ def create_loan(item: LoanCreate):
                     "deletion is pending or completed."
                 ),
             )
-
-        # Check equipment while holding the transaction lock.
-        try:
-            equipment = get_equipment(item.equipment_id)
-        except httpx.RequestError as exc:
-            raise HTTPException(
-                status_code=503,
-                detail="Equipment Service unavailable.",
-            ) from exc
-        except httpx.HTTPStatusError as exc:
-            raise HTTPException(
-                status_code=502,
-                detail="Equipment Service returned an error.",
-            ) from exc
-
-        if equipment is None:
-            raise HTTPException(
-                status_code=404,
-                detail=f"Equipment {item.equipment_id} not found.",
-            )
-
-        # Preserve the original inclusive overlap rule.
         if overlap_exists(
             conn,
             item.equipment_id,
@@ -138,33 +136,19 @@ def create_loan(item: LoanCreate):
         ):
             raise HTTPException(
                 status_code=409,
-                detail=(
-                    "Loan conflicts with an existing "
-                    "active loan."
-                ),
+                detail="Loan conflicts with an existing active loan.",
             )
-
         cursor = conn.execute(
             """
-            INSERT INTO loans(
-                equipment_id,
-                start_date,
-                end_date
-            )
+            INSERT INTO loans(equipment_id, start_date, end_date)
             VALUES (?, ?, ?)
             """,
-            (
-                item.equipment_id,
-                item.start_date,
-                item.end_date,
-            ),
+            (item.equipment_id, item.start_date, item.end_date),
         )
-
         created = conn.execute(
             "SELECT * FROM loans WHERE id=?",
             (cursor.lastrowid,),
         ).fetchone()
-
         return dict(created)
 
 
