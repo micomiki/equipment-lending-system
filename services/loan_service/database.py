@@ -29,6 +29,7 @@ def db():
 
 def init_db():
     with db() as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("""
             CREATE TABLE IF NOT EXISTS loans (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -48,6 +49,12 @@ def init_db():
         updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             )
         """)
+
+
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_loans_availability "
+            "ON loans(equipment_id, status, start_date, end_date)"
+        )
 
 
 def rows(sql, params=()):

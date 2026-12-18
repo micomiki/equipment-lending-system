@@ -14,3 +14,16 @@ __pycache__/
 .env
 .vscode/
 .idea/
+
+# Generated performance results
+/results*/
+
+# Jupyter temporary files
+.ipynb_checkpoints/
+
+# Python generated files
+__pycache__/
+*.pyc
+
+# Generated performance results
+/results*/

@@ -1,0 +1,6 @@
+# Additional, optional development tools for performance testing and analysis.
+locust>=2.40,<3
+pandas>=2.2
+matplotlib>=3.8
+notebook>=7
+ipykernel>=6
